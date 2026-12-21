@@ -106,8 +106,8 @@ them from their own `main.js`:
   `storage.googleapis.com/liquid-commerse-assets/sdk/cloud/`.
   `window.LiquidCommerce(key, opts)` returns a client. Since DELIV-3315
   (Dec 2026) Cloud no longer serves stored shopper data to browsers, so it is
-  only used for what stays open: address autocomplete, the card form and
-  finalizing a saved card. Loaded by `/standard/` and `/create-payment/`.
+  only used for what stays open: address autocomplete and the card form.
+  Loaded by `/standard/` and `/create-payment/`.
 - **elements-services `/api/ralph-lauren/*`** — sign-in and the signed-in
   shopper's profile, default address and default card, read and written
   server-side. Used by `/` and `/create-payment/`.
@@ -138,7 +138,10 @@ How `/` behaves:
    `elements-services` `POST /api/ralph-lauren/sign-in`. A valid login answers
    `{ token, expiresAt, shopper }`, where `shopper` is
    `{ email, profile, address, card }` for **that email** — its default address
-   and default card only. A wrong one is a 401.
+   and default card only. Only a wrong login is a 401 ("Invalid email or
+   password"); any other failure shows "Sign-in is unavailable". If the login is
+   valid but Cloud can't be read, `shopper` is `null` and the store opens
+   without prefill.
 2. On success the storefront renders and Elements boots.
 3. The page prefills the storefront address from `shopper.address`
    immediately, then — on the `lce:actions.checkout_loaded` event — the
@@ -151,9 +154,9 @@ date, address and a saved card. It sends the sign-in token to
 `POST payment-session`, `PUT card`), which only ever reach the signed-in
 email. Saving an address or card replaces the previous one. Card capture uses
 the standalone `LiquidCommercePaymentElement` factory with a payment session
-opened by elements-services, then `createConfirmationToken()` and the cloud
-SDK's `confirmPaymentSession()` for the `pm_…` id, which is sent to
-`PUT card`.
+opened by elements-services, then `createConfirmationToken()`; its token goes
+to `PUT card`, and elements-services confirms the card as the same partner that
+opened the session (Vault refuses a different one) before attaching it.
 
 > **Why the server hop.** Until Dec 2026 both pages called the cloud SDK's
 > `user.session({ email })` from the browser and got the whole shopper back.

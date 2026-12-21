@@ -98,7 +98,10 @@ Consequences worth knowing:
   Since DELIV-3315 (Dec 2026) Cloud answers browser callers' `user.session()`
   with an empty shell and refuses `user.fetch`, address and card writes (403).
   That data goes through elements-services. The cloud SDK is fine for address
-  autocomplete, the card form and `confirmPaymentSession()`.
+  autocomplete and the card form. Don't finalize cards with the SDK's
+  `confirmPaymentSession()`: it runs as `CLOUD_API_KEY`'s partner, while the
+  session was opened as elements-services' RL partner, and Vault refuses a
+  mismatch. Send the element's token to `PUT /api/ralph-lauren/shopper/card`.
 - **The storefront gate is not access control; the shopper data is.** The store
   is public JS and the overlay is cosmetic. elements-services serves shopper
   data only to a valid login, and only for that login's email.

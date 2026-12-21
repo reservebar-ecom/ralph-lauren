@@ -88,10 +88,17 @@ const PRODUCTS = [
 
 // ── Auth (sign-in overlay) ─────────────────────────────────────────────────────
 
+const SIGN_IN_ERRORS = {
+  invalid: "Invalid email or password. Please try again.",
+  unavailable: "Sign-in is unavailable right now. Please try again in a moment.",
+};
+
 // Sign in against elements-services (POST { email, password } →
-// { data: { token, expiresAt, shopper } }). Resolves with that payload, or null
-// for wrong credentials or a failed request. Only the shopper is used here; the
-// token is for /create-payment's edit routes.
+// { data: { token, expiresAt, shopper } }). Resolves with { session } on
+// success, or { error } naming which message to show: only a 401 is a wrong
+// login; anything else (throttled, server or network trouble) is "unavailable".
+// `shopper` is null when the login is valid but Cloud could not be read — the
+// store then opens without prefill. The token is for /create-payment only.
 async function signInRlUser(email, password) {
   try {
     const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/ralph-lauren/sign-in`, {
@@ -99,12 +106,16 @@ async function signInRlUser(email, password) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
-    if (!res.ok) return null;
+    if (res.status === 401) return { error: "invalid" };
     const body = await res.json().catch(() => null);
-    return body?.data?.shopper ? body.data : null;
+    if (!res.ok || !body?.data?.token) {
+      console.warn("[RL] Sign-in failed:", res.status, body?.message);
+      return { error: "unavailable" };
+    }
+    return { session: body.data };
   } catch (err) {
     console.warn("[RL] Sign-in failed:", err);
-    return null;
+    return { error: "unavailable" };
   }
 }
 
@@ -149,13 +160,15 @@ function requestLogin(signIn) {
       const email = emailInput.value.trim();
       const password = input.value;
       if (!email || !password) {
+        error.textContent = SIGN_IN_ERRORS.invalid;
         error.classList.add("rl-show");
         return;
       }
       submit.disabled = true;
-      const session = await signIn(email, password);
+      const { session, error: errorKind } = await signIn(email, password);
       submit.disabled = false;
       if (!session) {
+        error.textContent = SIGN_IN_ERRORS[errorKind];
         error.classList.add("rl-show");
         input.select();
         return;
@@ -291,6 +304,10 @@ function toElementsBirthDate(value) {
 // sign-in response's { email, profile, address, card }, already reduced to the
 // default address and card.
 async function prefillFromShopper(client, shopper) {
+  if (!shopper) {
+    console.warn("[RL] signed in, but the shopper could not be loaded — no prefill");
+    return;
+  }
   try {
     const { profile, address: addr, card } = shopper;
 

@@ -4,14 +4,13 @@
 // Flow: Sign in → Profile → Address → Payment. Sign-in loads the shopper for
 // that email (an empty one the first time); Address and Payment are optional
 // and leave existing data untouched when skipped. Card capture uses the
-// standalone LiquidCommercePaymentElement factory with createConfirmationToken()
-// and confirmPaymentSession(), matching reservebar-app's "My Wallet → Add Card".
+// standalone LiquidCommercePaymentElement factory and createConfirmationToken();
+// elements-services opens the session and confirms the card.
 //
 // Reads and writes of the shopper go through elements-services, behind the
 // same sign-in as the secured store: since DELIV-3315 (Dec 2026) Cloud refuses
 // stored profiles, addresses and cards to browser callers. The cloud SDK is
-// still used for what stays open to browsers: address autocomplete, the card
-// form, and finalizing the card it saves.
+// still used for address autocomplete and the card form.
 // ===========================================================================
 
 // ── Config ─────────────────────────────────────────────────────────────────
@@ -104,16 +103,19 @@ function isValidPhone(value) {
   return false;
 }
 
-// Build a readable, multi-line message from a thrown SDK error. Field-level
-// detail lives in `err.errors` (each with `.property` / `.constraints`); the
-// user route reports those under a generic "not found" message, so relabel it.
+// Build a readable, multi-line message from a thrown error. Field-level detail
+// lives in `errors` (cloud SDK: `.property` / `.constraints`; elements-services:
+// `.field` / `.message`). Entries without a field only repeat the message, so
+// they are left out. Cloud's user routes report field errors under a generic
+// "not found" message, so that is relabelled.
 function describeError(err) {
   const payload = err?.response?.data ?? err?.data ?? err ?? {};
-  const errors = Array.isArray(payload?.errors)
+  const allErrors = Array.isArray(payload?.errors)
     ? payload.errors
     : Array.isArray(err?.errors)
     ? err.errors
     : [];
+  const errors = allErrors.filter((e) => e?.property || e?.field);
   let baseMsg = payload?.message ?? err?.message ?? String(err);
   if (errors.length && /not.?found/i.test(baseMsg)) baseMsg = "Validation failed";
   const lines = [baseMsg];
@@ -133,7 +135,13 @@ function describeError(err) {
 // which describeError() reads. A 401 means the session token expired.
 let sessionToken = null;
 
+// Bumped by signOut(). A request that answers after the shopper changed throws
+// SessionChanged instead of applying a previous shopper's result to the page.
+let sessionGeneration = 0;
+class SessionChanged extends Error {}
+
 async function rlApi(method, path, body) {
+  const generation = sessionGeneration;
   const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/ralph-lauren/${path}`, {
     method,
     headers: {
@@ -143,6 +151,7 @@ async function rlApi(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const payload = await res.json().catch(() => ({}));
+  if (generation !== sessionGeneration) throw new SessionChanged();
   if (!res.ok) {
     if (res.status === 401 && sessionToken) signOut("Session expired — sign in again.");
     const err = new Error(payload?.message || `Request failed (${res.status})`);
@@ -160,10 +169,12 @@ async function runWithButton(button, busyLabel, action) {
   try {
     await action();
   } catch (err) {
+    if (err instanceof SessionChanged) return; // signed out meanwhile: nothing to report
     console.error(err);
     log(describeError(err));
   } finally {
-    button.disabled = false;
+    // Save card only works with a mounted card form (signOut() tears it down).
+    button.disabled = button.id === "save-card" && !paymentElement;
     button.textContent = idleLabel;
   }
 }
@@ -324,6 +335,12 @@ byId("email-form").addEventListener("submit", (e) => {
   runWithButton(e.submitter, "Signing in…", async () => {
     resetStepsUi();
     const session = await rlApi("POST", "sign-in", { email, password });
+    if (!session?.shopper) {
+      // The login is valid but the saved details could not be read. Editing now
+      // would start from blank fields, so stay on sign-in.
+      log("Signed in, but your saved details couldn't be loaded. Try again in a moment.");
+      return;
+    }
     sessionToken = session.token;
     byId("f-password").value = "";
     shopper = session.shopper;
@@ -344,6 +361,7 @@ byId("email-form").addEventListener("submit", (e) => {
 
 // Drop the session and return to the sign-in form, e.g. to switch shoppers.
 function signOut(message) {
+  sessionGeneration += 1;
   sessionToken = null;
   shopper = null;
   customerEmail = null;
@@ -462,6 +480,14 @@ byId("address-form").addEventListener("submit", (e) => {
     log("Address line 1, city, state and ZIP are required");
     return;
   }
+  if (!/^\d{5}(-\d{4})?$/.test(getField("a-zip"))) {
+    log("ZIP must be 5 digits (or ZIP+4, e.g. 10001-1234).");
+    return;
+  }
+  if (getField("a-country") && !/^[A-Za-z]{2}$/.test(getField("a-country"))) {
+    log("Country must be a 2-letter code, e.g. US.");
+    return;
+  }
   runWithButton(e.submitter, "Saving…", async () => {
     const address = collectFields(ADDRESS_FIELDS);
     if (selectedPlace.lat != null) address.lat = selectedPlace.lat;
@@ -491,6 +517,7 @@ byId("skip-address").addEventListener("click", () => {
 async function mountPaymentElement() {
   if (isPaymentMounted) return;
   isPaymentMounted = true;
+  const generation = sessionGeneration;
   try {
     log("creating payment session…");
     // Opened server-side for the signed-in shopper, so the browser never needs
@@ -507,8 +534,14 @@ async function mountPaymentElement() {
       elementOptions: { layout: "tabs" },
     };
     // The cloud-sdk UMD exposes the element factory at window.LiquidCommercePaymentElement.
-    paymentElement = window.LiquidCommercePaymentElement(paymentOptions);
-    await paymentElement.mount(paymentOptions);
+    const element = window.LiquidCommercePaymentElement(paymentOptions);
+    await element.mount(paymentOptions);
+    if (generation !== sessionGeneration) {
+      // Signed out while mounting: this form belongs to the previous shopper.
+      try { element.unmount(); element.destroy(); } catch (_) {}
+      return;
+    }
+    paymentElement = element;
 
     paymentElement.subscribe("ready", () => {
       byId("save-card").disabled = false;
@@ -518,13 +551,15 @@ async function mountPaymentElement() {
       log(`card load error: ${event?.error?.message ?? "unknown"}`);
     });
   } catch (err) {
+    if (err instanceof SessionChanged) return; // signOut() already reset the mount state
     isPaymentMounted = false;
     console.error(err);
     log(`payment mount error: ${err?.message ?? err}`);
   }
 }
 
-// Save the card: confirmation token → confirm session → attach to the shopper.
+// Save the card: confirmation token → elements-services confirms it and attaches
+// it to the shopper.
 byId("save-card").addEventListener("click", (e) => {
   runWithButton(e.currentTarget, "Saving…", async () => {
     // Confirmation token (runs client-side 3DS / confirmSetup when needed).
@@ -538,21 +573,11 @@ byId("save-card").addEventListener("click", (e) => {
       return;
     }
 
-    // Finalize the session → resolves the payment method id. The element only
-    // hands back a token for this SDK route, so it stays in the browser.
-    const { data: confirmation } = await cloud.user.confirmPaymentSession(tokenResult.token);
-    const paymentMethodId = confirmation?.id;
-    if (!paymentMethodId) {
-      console.error("[create-payment] confirmPaymentSession returned:", confirmation);
-      log("confirm error: no payment method id returned");
-      return;
-    }
-    log(`payment method id: ${paymentMethodId}`);
-
-    // Attach as the default card; elements-services removes the older cards so
-    // exactly one remains.
-    shopper = await rlApi("PUT", "shopper/card", { paymentMethodId });
-    log(`saved payment method to shopper: ${shopper.card?.id ?? paymentMethodId}`);
+    // elements-services confirms the card as the same partner that opened the
+    // session (Vault refuses another), makes it the default and removes the
+    // older cards so exactly one remains.
+    shopper = await rlApi("PUT", "shopper/card", { token: tokenResult.token });
+    log(`saved payment method to shopper: ${shopper.card?.id ?? "(ok)"}`);
 
     completeStep("payment");
     paymentElement.unmount();
