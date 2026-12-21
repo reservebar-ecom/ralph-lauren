@@ -1,23 +1,34 @@
 // ===========================================================================
 // Create / update a shopper and save a card (cloud-sdk)
 //
-// Flow: Email lookup → Profile → Address → Payment. The email step resolves an
-// existing shopper or starts a new one; Address and Payment are optional and
-// leave existing data untouched when skipped. Card capture uses the standalone
-// LiquidCommercePaymentElement factory with createConfirmationToken() and
-// confirmPaymentSession(), matching reservebar-app's "My Wallet → Add Card".
+// Flow: Sign in → Profile → Address → Payment. Sign-in loads the shopper for
+// that email (an empty one the first time); Address and Payment are optional
+// and leave existing data untouched when skipped. Card capture uses the
+// standalone LiquidCommercePaymentElement factory and createConfirmationToken();
+// elements-services opens the session and confirms the card.
+//
+// Reads and writes of the shopper go through elements-services, behind the
+// same sign-in as the secured store: since DELIV-3315 (Dec 2026) Cloud refuses
+// stored profiles, addresses and cards to browser callers. The cloud SDK is
+// still used for address autocomplete and the card form.
 // ===========================================================================
 
 // ── Config ─────────────────────────────────────────────────────────────────
-// Same cloud target as the secured page (src/secured/main.js) so a shopper
-// saved here is found when that page looks the user up by email.
+// Same elements-services as the secured page (src/secured/main.js), so a shopper
+// saved here is the one that page prefills after sign-in.
+const ELEMENTS_SERVICES_BASE = {
+  staging: "https://elements-services-staging-948630220003.us-central1.run.app",
+  production: "https://elements-services-production-948630220003.us-central1.run.app",
+};
+const ELEMENTS_SERVICES_BASE_URL = ELEMENTS_SERVICES_BASE.production;
+
+// The cloud SDK covers address autocomplete and the card form only.
 const CLOUD_API_ENV = "prod";
 const CLOUD_API_KEY = "712ef221200c9fe21e13ddd9f6a60dfe5823cf7d9f22570a15289aa6";
 const GOOGLE_PLACES_API_KEY = "AIzaSyBSrLjV0Sj5ZV3ZSz8MLhCCULFQt8hzFwU"; // address autocomplete/details
 
 // Field key → input-id maps, shared by the collect / prefill / reset helpers.
 const PROFILE_FIELDS = {
-  email: "f-email",
   firstName: "f-first",
   lastName: "f-last",
   phone: "f-phone",
@@ -92,16 +103,19 @@ function isValidPhone(value) {
   return false;
 }
 
-// Build a readable, multi-line message from a thrown SDK error. Field-level
-// detail lives in `err.errors` (each with `.property` / `.constraints`); the
-// user route reports those under a generic "not found" message, so relabel it.
+// Build a readable, multi-line message from a thrown error. Field-level detail
+// lives in `errors` (cloud SDK: `.property` / `.constraints`; elements-services:
+// `.field` / `.message`). Entries without a field only repeat the message, so
+// they are left out. Cloud's user routes report field errors under a generic
+// "not found" message, so that is relabelled.
 function describeError(err) {
   const payload = err?.response?.data ?? err?.data ?? err ?? {};
-  const errors = Array.isArray(payload?.errors)
+  const allErrors = Array.isArray(payload?.errors)
     ? payload.errors
     : Array.isArray(err?.errors)
     ? err.errors
     : [];
+  const errors = allErrors.filter((e) => e?.property || e?.field);
   let baseMsg = payload?.message ?? err?.message ?? String(err);
   if (errors.length && /not.?found/i.test(baseMsg)) baseMsg = "Validation failed";
   const lines = [baseMsg];
@@ -115,6 +129,35 @@ function describeError(err) {
   return lines.join("\n");
 }
 
+// ── elements-services ───────────────────────────────────────────────────────
+// Call elements-services' temporary RL shopper routes (/api/other/rl-shopper).
+// There is no session: every call carries the login, which is kept in memory
+// only until Sign out. An error throws with the error envelope
+// ({ message, errors: [{ field, message }] }) as `.data`, read by describeError().
+let login = null; // { email, password }
+
+// Bumped by signOut(). A request that answers after the shopper changed throws
+// SessionChanged instead of applying a previous shopper's result to the page.
+let sessionGeneration = 0;
+class SessionChanged extends Error {}
+
+async function rlApi(path, body = {}) {
+  const generation = sessionGeneration;
+  const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/other/rl-shopper${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, ...login }),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (generation !== sessionGeneration) throw new SessionChanged();
+  if (!res.ok) {
+    const err = new Error(payload?.message || `Request failed (${res.status})`);
+    err.data = payload;
+    throw err;
+  }
+  return payload;
+}
+
 // Run an async action with a button in a "busy" state, restoring it afterwards.
 async function runWithButton(button, busyLabel, action) {
   const idleLabel = button.textContent;
@@ -123,10 +166,12 @@ async function runWithButton(button, busyLabel, action) {
   try {
     await action();
   } catch (err) {
+    if (err instanceof SessionChanged) return; // signed out meanwhile: nothing to report
     console.error(err);
     log(describeError(err));
   } finally {
-    button.disabled = false;
+    // Save card only works with a mounted card form (signOut() tears it down).
+    button.disabled = button.id === "save-card" && !paymentElement;
     button.textContent = idleLabel;
   }
 }
@@ -166,16 +211,15 @@ document.addEventListener("click", (e) => {
 
 // ── Shared state ──────────────────────────────────────────────────────────────
 let cloud = null;
-let customerId = null;
 let customerEmail = null;
 let paymentElement = null;
 let isPaymentMounted = false;
 const selectedPlace = { lat: null, long: null, placesId: null };
-// The shopper's saved address / cards, used to purge stale records so an update
-// leaves exactly the address + card entered here (no duplicates).
-let existingAddresses = [];
-let existingPayments = [];
-// Whether the looked-up email resolved to a populated shopper (drives labels).
+// The signed-in shopper as elements-services answers it: { email, profile,
+// address, card }, reduced to the default address and card. A saved address
+// or card becomes the default; older ones stay on file but aren't prefilled.
+let shopper = null;
+// Whether the signed-in email already had profile, address or card data (drives labels).
 let isExistingShopper = false;
 
 // ── SDK init ──────────────────────────────────────────────────────────────────
@@ -195,18 +239,18 @@ let isExistingShopper = false;
   log(`Init error: ${err?.message ?? err}`);
 });
 
-// ── Step 1 — Shopper (email lookup → profile) ─────────────────────────────────
+// ── Step 1 — Shopper (sign-in → profile) ───────────────────────────────────────
 
-// Populate every step's fields and labels from a resolved shopper.
-function applyShopperToSteps(user) {
+// Populate every step's fields and labels from the signed-in shopper.
+function applyShopperToSteps({ profile, address: addr, card }) {
   const key = isExistingShopper ? "existing" : "new";
 
   // Profile.
-  setField("f-first", user.firstName || "");
-  setField("f-last", user.lastName || "");
-  setField("f-phone", user.phone || "");
-  setField("f-dob", (user.birthDate || "").split("T")[0]);
-  setField("f-company", user.company || "Ralph Lauren"); // demo default when unset
+  setField("f-first", profile.firstName || "");
+  setField("f-last", profile.lastName || "");
+  setField("f-phone", profile.phone || "");
+  setField("f-dob", (profile.birthDate || "").split("T")[0]);
+  setField("f-company", profile.company || "Ralph Lauren"); // demo default when unset
 
   const status = byId("profile-status");
   status.className = `status ${key}`;
@@ -215,9 +259,8 @@ function applyShopperToSteps(user) {
     : "New shopper — fill in the details, then Create.";
   byId("profile-submit").textContent = LABELS.profileSubmit[key];
 
-  // Address — prefill the default (or first) saved address, matching its
-  // street / placesId / coords so an unedited save updates it in place.
-  const addr = existingAddresses.find((a) => a.isDefault) || existingAddresses[0];
+  // Address — prefill the saved default, keeping its placesId / coords so an
+  // unedited save updates it in place.
   if (addr) {
     setField("a-one", addr.one);
     setField("a-two", addr.two);
@@ -238,28 +281,27 @@ function applyShopperToSteps(user) {
   }
 
   // Payment — card details live in Stripe (read-only here); show what's on file.
-  showCurrentCard(existingPayments);
+  showCurrentCard(card);
 }
 
 // Render the card currently on file (if any) and relabel the payment buttons.
-function showCurrentCard(payments) {
-  const pm = payments.find((p) => p.isDefault) || payments[0];
+function showCurrentCard(card) {
   const el = byId("current-card");
-  if (!pm?.card) {
+  if (!card) {
     el.hidden = true;
     return;
   }
   el.hidden = false;
   el.innerHTML =
-    `Current card: <span class="chip">${escapeHtml(pm.card.brand || "card")}</span> ` +
-    `•••• ${escapeHtml(pm.card.last4 || "")} · exp ` +
-    `${escapeHtml(String(pm.card.expMonth || ""))}/${escapeHtml(String(pm.card.expYear || ""))}`;
+    `Current card: <span class="chip">${escapeHtml(card.brand || "card")}</span> ` +
+    `•••• ${escapeHtml(card.last4 || "")} · exp ` +
+    `${escapeHtml(String(card.expMonth || ""))}/${escapeHtml(String(card.expYear || ""))}`;
   byId("save-card").textContent = LABELS.paymentSubmit.existing;
   byId("skip-payment").textContent = LABELS.paymentSkip.existing;
 }
 
 // Reset the address / payment steps to their "new shopper" defaults, so
-// switching emails never leaves a prior shopper's data behind.
+// switching shoppers never leaves a prior shopper's data behind.
 function resetStepsUi() {
   Object.values(ADDRESS_FIELDS).forEach((id) => setField(id, id === "a-country" ? "US" : ""));
   selectedPlace.lat = null;
@@ -277,30 +319,43 @@ function resetStepsUi() {
   byId("skip-payment").textContent = LABELS.paymentSkip.new;
 }
 
-// Look the shopper up by email. session() is an upsert (there's no read-by-email
-// endpoint): a missing email is created as an empty shell here and filled in on
-// the profile save — the result is the same either way.
+// Sign in with an RL login (the same ones the secured store accepts). Sign-in
+// answers the shopper for that email, creating an empty one the first time.
 byId("email-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const email = getField("f-email");
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
-    log("Enter a valid email to continue.");
+  const password = byId("f-password").value;
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || !password) {
+    log("Enter your email and password to continue.");
     return;
   }
-  runWithButton(e.submitter, "Checking…", async () => {
+  runWithButton(e.submitter, "Signing in…", async () => {
     resetStepsUi();
-    const { data: user } = await cloud.user.session({ email });
-    customerId = user.id;
-    customerEmail = user.email;
-    existingAddresses = user.addresses || [];
-    existingPayments = user.savedPayments || [];
+    login = { email, password };
+    let result;
+    try {
+      result = await rlApi("");
+    } catch (err) {
+      login = null;
+      throw err;
+    }
+    if (!result?.shopper) {
+      // The login is valid but the saved details could not be read. Editing now
+      // would start from blank fields, so stay on sign-in.
+      login = null;
+      log("Signed in, but your saved details couldn't be loaded. Try again in a moment.");
+      return;
+    }
+    byId("f-password").value = "";
+    shopper = result.shopper;
+    customerEmail = shopper.email;
+    const { profile } = shopper;
     isExistingShopper = Boolean(
-      user.firstName || user.lastName || user.phone ||
-      existingAddresses.length || existingPayments.length
+      profile.firstName || profile.lastName || profile.phone || shopper.address || shopper.card
     );
-    log(`shopper ${isExistingShopper ? "found" : "is new"}: ${customerId} (${customerEmail})`);
+    log(`signed in — shopper ${isExistingShopper ? "found" : "is new"}: ${customerEmail}`);
 
-    applyShopperToSteps(user);
+    applyShopperToSteps(shopper);
 
     byId("email-form").hidden = true;
     byId("profile-form").hidden = false;
@@ -308,14 +363,30 @@ byId("email-form").addEventListener("submit", (e) => {
   });
 });
 
-// Switch shoppers by returning to the email lookup.
-byId("change-email").addEventListener("click", () => {
+// Drop the session and return to the sign-in form, e.g. to switch shoppers.
+function signOut(message) {
+  sessionGeneration += 1;
+  login = null;
+  shopper = null;
+  customerEmail = null;
+  if (message) log(message);
+  if (paymentElement) {
+    try { paymentElement.unmount(); paymentElement.destroy(); } catch (_) {}
+    paymentElement = null;
+  }
+  isPaymentMounted = false;
+  byId("save-card").disabled = true;
+  for (const step of STEP_ORDER) stepStates[step] = step === "profile" ? "active" : "locked";
+  renderSteps();
+  byId("done").hidden = true;
   byId("profile-form").hidden = true;
   byId("email-form").hidden = false;
   byId("f-email").focus();
-});
+}
 
-// Save the profile. session() upserts, targeted by id once the lookup resolved it.
+byId("change-email").addEventListener("click", () => signOut());
+
+// Save the profile, for the signed-in email (it cannot be changed here).
 byId("profile-form").addEventListener("submit", (e) => {
   e.preventDefault();
   if (!getField("f-first")) {
@@ -332,15 +403,11 @@ byId("profile-form").addEventListener("submit", (e) => {
   }
   runWithButton(e.submitter, isExistingShopper ? "Updating…" : "Creating…", async () => {
     const profile = collectFields(PROFILE_FIELDS);
-    if (customerId) profile.id = customerId; // target the resolved shopper by id
-
-    const { data: user } = await cloud.user.session(profile);
-    customerId = user.id;
-    customerEmail = user.email;
-    log(`1) ${isExistingShopper ? "updated" : "created"} shopper: ${customerId} (${customerEmail})`);
+    ({ shopper } = await rlApi("/profile", profile));
+    log(`1) ${isExistingShopper ? "updated" : "created"} shopper: ${customerEmail}`);
 
     const fullName = `${profile.firstName} ${profile.lastName ?? ""}`.trim();
-    showStepSummary("profile", `${fullName} · ${customerEmail}`);
+    showStepSummary("profile", `${escapeHtml(fullName)} · ${escapeHtml(customerEmail)}`);
     completeStep("profile");
   });
 });
@@ -409,32 +476,33 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".autocomplete")) hideSuggestions();
 });
 
-// Save the address. addAddress upserts by match key (street / placesId / coords),
-// so a changed address inserts a new row — purge the rest to keep exactly one.
+// Save the address. elements-services makes it the default, which is the one
+// the secured store prefills.
 byId("address-form").addEventListener("submit", (e) => {
   e.preventDefault();
   if (!getField("a-one") || !getField("a-city") || !getField("a-state") || !getField("a-zip")) {
     log("Address line 1, city, state and ZIP are required");
     return;
   }
+  if (!/^\d{5}(-\d{4})?$/.test(getField("a-zip"))) {
+    log("ZIP must be 5 digits (or ZIP+4, e.g. 10001-1234).");
+    return;
+  }
+  if (getField("a-country") && !/^[A-Za-z]{2}$/.test(getField("a-country"))) {
+    log("Country must be a 2-letter code, e.g. US.");
+    return;
+  }
   runWithButton(e.submitter, "Saving…", async () => {
-    const address = {
-      customerId,
-      type: "shipping",
-      isDefault: true,
-      ...collectFields(ADDRESS_FIELDS),
-    };
+    const address = collectFields(ADDRESS_FIELDS);
     if (selectedPlace.lat != null) address.lat = selectedPlace.lat;
     if (selectedPlace.long != null) address.long = selectedPlace.long;
     if (selectedPlace.placesId) address.placesId = selectedPlace.placesId;
 
-    const { data: saved } = await cloud.user.addAddress(address);
-    log(`2) saved address: ${saved?.id ?? "(ok)"}`);
-    await purgeAddressesExcept(existingAddresses, saved?.id);
-    existingAddresses = saved ? [saved] : [];
+    ({ shopper } = await rlApi("/address", address));
+    log("2) saved address");
     showStepSummary(
       "address",
-      `${address.one}${address.two ? `, ${address.two}` : ""}, ${address.city}, ${address.state} ${address.zip}`
+      escapeHtml(`${address.one}${address.two ? `, ${address.two}` : ""}, ${address.city}, ${address.state} ${address.zip}`)
     );
     completeStep("address");
   });
@@ -444,45 +512,40 @@ byId("address-form").addEventListener("submit", (e) => {
 byId("skip-address").addEventListener("click", () => {
   showStepSummary(
     "address",
-    isExistingShopper && existingAddresses.length ? "Kept existing address" : "Skipped — no address added"
+    isExistingShopper && shopper?.address ? "Kept existing address" : "Skipped — no address added"
   );
   completeStep("address");
 });
-
-// Remove every saved address except `keepId`. Non-defaults go first — the backend
-// refuses to purge a default address while others still exist.
-async function purgeAddressesExcept(addresses, keepId) {
-  const toPurge = (addresses || [])
-    .filter((a) => a?.id && a.id !== keepId)
-    .sort((a, b) => (a.isDefault ? 1 : 0) - (b.isDefault ? 1 : 0));
-  for (const addr of toPurge) {
-    try {
-      await cloud.user.purgeAddress(addr.id);
-      log(`removed old address ${addr.id}`);
-    } catch (err) {
-      log(`could not remove old address ${addr.id}: ${err?.message ?? err}`);
-    }
-  }
-}
 
 // ── Step 3 — Payment ────────────────────────────────────────────────────────────
 async function mountPaymentElement() {
   if (isPaymentMounted) return;
   isPaymentMounted = true;
+  const generation = sessionGeneration;
   try {
     log("creating payment session…");
-    const { data: session } = await cloud.user.paymentSession({ customerId, customerEmail });
-    if (!session?.key || !session?.secret) throw new Error("payment session is missing key/secret");
+    // Opened server-side for the signed-in shopper, so the browser never needs
+    // the customer id.
+    const session = await rlApi("/payment-session");
+    if (!session?.publishableKey || !session?.clientSecret) {
+      throw new Error("payment session is missing key/secret");
+    }
 
     const paymentOptions = {
-      session: { key: session.key, secret: session.secret, createdAt: new Date() },
+      session: { key: session.publishableKey, secret: session.clientSecret, createdAt: new Date() },
       elementId: "payment-element",
       appearance: { theme: "stripe" },
       elementOptions: { layout: "tabs" },
     };
     // The cloud-sdk UMD exposes the element factory at window.LiquidCommercePaymentElement.
-    paymentElement = window.LiquidCommercePaymentElement(paymentOptions);
-    await paymentElement.mount(paymentOptions);
+    const element = window.LiquidCommercePaymentElement(paymentOptions);
+    await element.mount(paymentOptions);
+    if (generation !== sessionGeneration) {
+      // Signed out while mounting: this form belongs to the previous shopper.
+      try { element.unmount(); element.destroy(); } catch (_) {}
+      return;
+    }
+    paymentElement = element;
 
     paymentElement.subscribe("ready", () => {
       byId("save-card").disabled = false;
@@ -492,13 +555,15 @@ async function mountPaymentElement() {
       log(`card load error: ${event?.error?.message ?? "unknown"}`);
     });
   } catch (err) {
+    if (err instanceof SessionChanged) return; // signOut() already reset the mount state
     isPaymentMounted = false;
     console.error(err);
     log(`payment mount error: ${err?.message ?? err}`);
   }
 }
 
-// Save the card: confirmation token → confirm session → attach to the shopper.
+// Save the card: confirmation token → elements-services confirms it and attaches
+// it to the shopper.
 byId("save-card").addEventListener("click", (e) => {
   runWithButton(e.currentTarget, "Saving…", async () => {
     // Confirmation token (runs client-side 3DS / confirmSetup when needed).
@@ -512,21 +577,10 @@ byId("save-card").addEventListener("click", (e) => {
       return;
     }
 
-    // Confirm the session → resolves the payment method id.
-    const { data: confirmation } = await cloud.user.confirmPaymentSession(tokenResult.token);
-    const paymentMethodId = confirmation?.id;
-    if (!paymentMethodId) {
-      console.error("[create-payment] confirmPaymentSession returned:", confirmation);
-      log("confirm error: no payment method id returned");
-      return;
-    }
-    log(`payment method id: ${paymentMethodId}`);
-
-    // Attach as the default card, then purge older cards so exactly one remains.
-    const { data: saved } = await cloud.user.addPayment({ customerId, paymentMethodId, isDefault: true });
-    log(`saved payment method to user: ${saved?.id ?? paymentMethodId}`);
-    await purgePaymentsExcept(existingPayments, saved?.id);
-    existingPayments = saved ? [saved] : [];
+    // elements-services confirms the card as the same partner that opened the
+    // session (Vault refuses another) and makes it the default.
+    ({ shopper } = await rlApi("/card", { token: tokenResult.token }));
+    log(`saved payment method to shopper: ${shopper.card?.id ?? "(ok)"}`);
 
     completeStep("payment");
     paymentElement.unmount();
@@ -545,20 +599,6 @@ byId("skip-payment").addEventListener("click", () => {
   finish();
 });
 
-// Remove every saved card except `keepId`. A card can't be edited in place — its
-// details live in Stripe — so replacing one means add-new + purge-old.
-async function purgePaymentsExcept(payments, keepId) {
-  const toPurge = (payments || []).filter((p) => p?.id && p.id !== keepId);
-  for (const pm of toPurge) {
-    try {
-      await cloud.user.purgePayment(customerId, pm.id);
-      log(`removed old card ${pm.id}`);
-    } catch (err) {
-      log(`could not remove old card ${pm.id}: ${err?.message ?? err}`);
-    }
-  }
-}
-
 // Show the success banner (after saving a card, skipping payment, or a
 // profile-only update).
 function finish() {
@@ -566,6 +606,6 @@ function finish() {
   done.hidden = false;
   done.innerHTML =
     `<strong>All set 🎉</strong><br/>Shopper <b>${escapeHtml(customerEmail)}</b> is saved and up to date. ` +
-    `Go to <a href="/">the secured store</a> and sign in with this email — whatever profile, address ` +
+    `Go to <a href="/">the secured store</a> and sign in with the same login — whatever profile, address ` +
     `and payment details are on file will be prefilled at checkout.`;
 }
