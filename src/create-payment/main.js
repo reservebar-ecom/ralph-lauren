@@ -130,35 +130,32 @@ function describeError(err) {
 }
 
 // ── elements-services ───────────────────────────────────────────────────────
-// Call a /api/ralph-lauren route. Answers the envelope's `data`; an error throws
-// with the error envelope ({ message, errors: [{ field, message }] }) as `.data`,
-// which describeError() reads. A 401 means the session token expired.
-let sessionToken = null;
+// Call elements-services' temporary RL shopper routes (/api/other/rl-shopper).
+// There is no session: every call carries the login, which is kept in memory
+// only until Sign out. An error throws with the error envelope
+// ({ message, errors: [{ field, message }] }) as `.data`, read by describeError().
+let login = null; // { email, password }
 
 // Bumped by signOut(). A request that answers after the shopper changed throws
 // SessionChanged instead of applying a previous shopper's result to the page.
 let sessionGeneration = 0;
 class SessionChanged extends Error {}
 
-async function rlApi(method, path, body) {
+async function rlApi(path, body = {}) {
   const generation = sessionGeneration;
-  const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/ralph-lauren/${path}`, {
-    method,
-    headers: {
-      "Content-Type": "application/json",
-      ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
+  const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/other/rl-shopper${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, ...login }),
   });
   const payload = await res.json().catch(() => ({}));
   if (generation !== sessionGeneration) throw new SessionChanged();
   if (!res.ok) {
-    if (res.status === 401 && sessionToken) signOut("Session expired — sign in again.");
     const err = new Error(payload?.message || `Request failed (${res.status})`);
     err.data = payload;
     throw err;
   }
-  return payload?.data;
+  return payload;
 }
 
 // Run an async action with a button in a "busy" state, restoring it afterwards.
@@ -219,8 +216,8 @@ let paymentElement = null;
 let isPaymentMounted = false;
 const selectedPlace = { lat: null, long: null, placesId: null };
 // The signed-in shopper as elements-services answers it: { email, profile,
-// address, card }, reduced to the default address and card. Replacing the
-// address or card server-side also removes the older ones.
+// address, card }, reduced to the default address and card. A saved address
+// or card becomes the default; older ones stay on file but aren't prefilled.
 let shopper = null;
 // Whether the signed-in email already had profile, address or card data (drives labels).
 let isExistingShopper = false;
@@ -334,16 +331,23 @@ byId("email-form").addEventListener("submit", (e) => {
   }
   runWithButton(e.submitter, "Signing in…", async () => {
     resetStepsUi();
-    const session = await rlApi("POST", "sign-in", { email, password });
-    if (!session?.shopper) {
+    login = { email, password };
+    let result;
+    try {
+      result = await rlApi("");
+    } catch (err) {
+      login = null;
+      throw err;
+    }
+    if (!result?.shopper) {
       // The login is valid but the saved details could not be read. Editing now
       // would start from blank fields, so stay on sign-in.
+      login = null;
       log("Signed in, but your saved details couldn't be loaded. Try again in a moment.");
       return;
     }
-    sessionToken = session.token;
     byId("f-password").value = "";
-    shopper = session.shopper;
+    shopper = result.shopper;
     customerEmail = shopper.email;
     const { profile } = shopper;
     isExistingShopper = Boolean(
@@ -362,7 +366,7 @@ byId("email-form").addEventListener("submit", (e) => {
 // Drop the session and return to the sign-in form, e.g. to switch shoppers.
 function signOut(message) {
   sessionGeneration += 1;
-  sessionToken = null;
+  login = null;
   shopper = null;
   customerEmail = null;
   if (message) log(message);
@@ -399,7 +403,7 @@ byId("profile-form").addEventListener("submit", (e) => {
   }
   runWithButton(e.submitter, isExistingShopper ? "Updating…" : "Creating…", async () => {
     const profile = collectFields(PROFILE_FIELDS);
-    shopper = await rlApi("PUT", "shopper/profile", profile);
+    ({ shopper } = await rlApi("/profile", profile));
     log(`1) ${isExistingShopper ? "updated" : "created"} shopper: ${customerEmail}`);
 
     const fullName = `${profile.firstName} ${profile.lastName ?? ""}`.trim();
@@ -472,8 +476,8 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".autocomplete")) hideSuggestions();
 });
 
-// Save the address. elements-services makes it the default and removes the
-// shopper's other addresses, so exactly one is left.
+// Save the address. elements-services makes it the default, which is the one
+// the secured store prefills.
 byId("address-form").addEventListener("submit", (e) => {
   e.preventDefault();
   if (!getField("a-one") || !getField("a-city") || !getField("a-state") || !getField("a-zip")) {
@@ -494,7 +498,7 @@ byId("address-form").addEventListener("submit", (e) => {
     if (selectedPlace.long != null) address.long = selectedPlace.long;
     if (selectedPlace.placesId) address.placesId = selectedPlace.placesId;
 
-    shopper = await rlApi("PUT", "shopper/address", address);
+    ({ shopper } = await rlApi("/address", address));
     log("2) saved address");
     showStepSummary(
       "address",
@@ -522,7 +526,7 @@ async function mountPaymentElement() {
     log("creating payment session…");
     // Opened server-side for the signed-in shopper, so the browser never needs
     // the customer id.
-    const session = await rlApi("POST", "shopper/payment-session");
+    const session = await rlApi("/payment-session");
     if (!session?.publishableKey || !session?.clientSecret) {
       throw new Error("payment session is missing key/secret");
     }
@@ -574,9 +578,8 @@ byId("save-card").addEventListener("click", (e) => {
     }
 
     // elements-services confirms the card as the same partner that opened the
-    // session (Vault refuses another), makes it the default and removes the
-    // older cards so exactly one remains.
-    shopper = await rlApi("PUT", "shopper/card", { token: tokenResult.token });
+    // session (Vault refuses another) and makes it the default.
+    ({ shopper } = await rlApi("/card", { token: tokenResult.token }));
     log(`saved payment method to shopper: ${shopper.card?.id ?? "(ok)"}`);
 
     completeStep("payment");

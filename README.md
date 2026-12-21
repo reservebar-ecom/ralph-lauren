@@ -108,7 +108,8 @@ them from their own `main.js`:
   (Dec 2026) Cloud no longer serves stored shopper data to browsers, so it is
   only used for what stays open: address autocomplete and the card form.
   Loaded by `/standard/` and `/create-payment/`.
-- **elements-services `/api/ralph-lauren/*`** — sign-in and the signed-in
+- **elements-services `/api/other/rl-shopper`** — a temporary bridge (until
+  the store moves to unified-checkout accounts): sign-in and the signed-in
   shopper's profile, default address and default card, read and written
   server-side. Used by `/` and `/create-payment/`.
 
@@ -135,8 +136,8 @@ sign in against them; neither creates or changes a password.
 How `/` behaves:
 
 1. A sign-in overlay collects email + password and posts them to
-   `elements-services` `POST /api/ralph-lauren/sign-in`. A valid login answers
-   `{ token, expiresAt, shopper }`, where `shopper` is
+   `elements-services` `POST /api/other/rl-shopper`. A valid login answers
+   `{ shopper }`, where `shopper` is
    `{ email, profile, address, card }` for **that email** — its default address
    and default card only. Only a wrong login is a 401 ("Invalid email or
    password"); any other failure shows "Sign-in is unavailable". If the login is
@@ -149,14 +150,15 @@ How `/` behaves:
 
 `/create-payment/` is a four-step flow — sign in → profile → address → payment
 — that creates or updates the shopper `/` prefills from: name, phone, birth
-date, address and a saved card. It sends the sign-in token to
-`/api/ralph-lauren/shopper/*` (`PUT profile`, `PUT address`,
-`POST payment-session`, `PUT card`), which only ever reach the signed-in
-email. Saving an address or card replaces the previous one. Card capture uses
-the standalone `LiquidCommercePaymentElement` factory with a payment session
-opened by elements-services, then `createConfirmationToken()`; its token goes
-to `PUT card`, and elements-services confirms the card as the same partner that
-opened the session (Vault refuses a different one) before attaching it.
+date, address and a saved card. There is no session: every call to
+`POST /api/other/rl-shopper/{profile,address,payment-session,card}` carries the
+login (held in memory until Sign out), and only ever reaches that email's
+shopper. A saved address or card becomes the default; older ones are left in
+place. Card capture uses the standalone `LiquidCommercePaymentElement` factory
+with a payment session opened by elements-services, then
+`createConfirmationToken()`; its token goes to `/card`, and elements-services
+confirms the card as the same partner that opened the session (Vault refuses a
+different one) before attaching it.
 
 > **Why the server hop.** Until Dec 2026 both pages called the cloud SDK's
 > `user.session({ email })` from the browser and got the whole shopper back.

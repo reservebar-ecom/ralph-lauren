@@ -90,10 +90,12 @@ Consequences worth knowing:
   development environment was removed; do not reintroduce a `development` entry
   or a `customApiUrl` override.
 - **`/` and `/create-payment/` are one feature, joined by the login.** Both
-  sign in at elements-services `POST /api/ralph-lauren/sign-in`; credentials are
+  sign in at elements-services `POST /api/other/rl-shopper`; credentials are
   configured there, not in this repo, and neither page creates or changes a
   password. create-payment writes shopper info (profile, address, card) for the
-  signed-in email through `/api/ralph-lauren/shopper/*` with the sign-in token.
+  signed-in email through `/api/other/rl-shopper/*`, sending the login on every
+  call. That route is a temporary bridge until the store moves to
+  unified-checkout accounts — keep changes to it minimal.
 - **Never read or write shopper data with the cloud SDK from the browser.**
   Since DELIV-3315 (Dec 2026) Cloud answers browser callers' `user.session()`
   with an empty shell and refuses `user.fetch`, address and card writes (403).
@@ -101,7 +103,7 @@ Consequences worth knowing:
   autocomplete and the card form. Don't finalize cards with the SDK's
   `confirmPaymentSession()`: it runs as `CLOUD_API_KEY`'s partner, while the
   session was opened as elements-services' RL partner, and Vault refuses a
-  mismatch. Send the element's token to `PUT /api/ralph-lauren/shopper/card`.
+  mismatch. Send the element's token to `POST /api/other/rl-shopper/card`.
 - **The storefront gate is not access control; the shopper data is.** The store
   is public JS and the overlay is cosmetic. elements-services serves shopper
   data only to a valid login, and only for that login's email.

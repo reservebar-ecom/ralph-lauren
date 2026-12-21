@@ -93,26 +93,26 @@ const SIGN_IN_ERRORS = {
   unavailable: "Sign-in is unavailable right now. Please try again in a moment.",
 };
 
-// Sign in against elements-services (POST { email, password } →
-// { data: { token, expiresAt, shopper } }). Resolves with { session } on
-// success, or { error } naming which message to show: only a 401 is a wrong
-// login; anything else (throttled, server or network trouble) is "unavailable".
+// Sign in against elements-services' temporary RL route (POST { email,
+// password } → { shopper }). Resolves with { session: { shopper } } on success,
+// or { error } naming which message to show: only a 401 is a wrong login;
+// anything else (throttled, server or network trouble) is "unavailable".
 // `shopper` is null when the login is valid but Cloud could not be read — the
-// store then opens without prefill. The token is for /create-payment only.
+// store then opens without prefill.
 async function signInRlUser(email, password) {
   try {
-    const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/ralph-lauren/sign-in`, {
+    const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/other/rl-shopper`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
     if (res.status === 401) return { error: "invalid" };
     const body = await res.json().catch(() => null);
-    if (!res.ok || !body?.data?.token) {
+    if (!res.ok || !body || !("shopper" in body)) {
       console.warn("[RL] Sign-in failed:", res.status, body?.message);
       return { error: "unavailable" };
     }
-    return { session: body.data };
+    return { session: body };
   } catch (err) {
     console.warn("[RL] Sign-in failed:", err);
     return { error: "unavailable" };
