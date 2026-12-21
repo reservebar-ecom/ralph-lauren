@@ -4,14 +4,17 @@
 // Gates the store behind an email/password sign-in, renders the product cards
 // with Liquid Commerce Elements, then prefills the storefront and checkout from
 // the signed-in shopper's saved profile, address, and payment method.
+//
+// The shopper comes back from elements-services' sign-in, not from the cloud
+// SDK: since DELIV-3315 (Dec 2026) Cloud no longer serves stored profiles,
+// addresses or cards to browser callers, so `cloud.user.session({ email })`
+// answers an empty shell. elements-services reads them server-side for the
+// email that just signed in.
 // ===========================================================================
 
 // ── Config ─────────────────────────────────────────────────────────────────
 const ELEMENTS_API_ENV = "production";
 const ELEMENTS_API_KEY = "pk_92f397cf72213c9b17304f7a_ecd6b226d1e83138a8a1a75f078f5a4179a690e5b7827cf2a346fe3ef6234302";
-
-const CLOUD_API_ENV = "prod";
-const CLOUD_API_KEY = "712ef221200c9fe21e13ddd9f6a60dfe5823cf7d9f22570a15289aa6";
 
 const ELEMENTS_SERVICES_BASE = {
   staging: "https://elements-services-staging-948630220003.us-central1.run.app",
@@ -85,27 +88,29 @@ const PRODUCTS = [
 
 // ── Auth (sign-in overlay) ─────────────────────────────────────────────────────
 
-// Validate credentials against elements-services (POST { email, password } →
-// { valid: boolean }).
-async function verifyRlUser(email, password) {
+// Sign in against elements-services (POST { email, password } →
+// { data: { token, expiresAt, shopper } }). Resolves with that payload, or null
+// for wrong credentials or a failed request. Only the shopper is used here; the
+// token is for /create-payment's edit routes.
+async function signInRlUser(email, password) {
   try {
-    const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/other/verify-rl-user`, {
+    const res = await fetch(`${ELEMENTS_SERVICES_BASE_URL}/api/ralph-lauren/sign-in`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
-    if (!res.ok) return false;
-    const data = await res.json().catch(() => null);
-    return data?.valid === true;
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return body?.data?.shopper ? body.data : null;
   } catch (err) {
-    console.warn("[RL] Credential verification failed:", err);
-    return false;
+    console.warn("[RL] Sign-in failed:", err);
+    return null;
   }
 }
 
-// Show the sign-in overlay and resolve with the authenticated email so the
-// caller can prefill from that user.
-function requestLogin(verify) {
+// Show the sign-in overlay and resolve with the sign-in payload so the caller
+// can prefill from its shopper.
+function requestLogin(signIn) {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.id = "rl-auth-overlay";
@@ -148,16 +153,16 @@ function requestLogin(verify) {
         return;
       }
       submit.disabled = true;
-      const ok = await verify(email, password);
+      const session = await signIn(email, password);
       submit.disabled = false;
-      if (!ok) {
+      if (!session) {
         error.classList.add("rl-show");
         input.select();
         return;
       }
       overlay.classList.remove("rl-visible");
       setTimeout(() => overlay.remove(), 200);
-      resolve(email);
+      resolve(session);
     });
   });
 }
@@ -280,26 +285,16 @@ function toElementsBirthDate(value) {
   return "";
 }
 
-// Prefill the storefront + checkout from the signed-in shopper (created via
+// Prefill the storefront + checkout from the signed-in shopper (edited via
 // /create-payment): the shipping address on the storefront, then customer info
-// and the saved payment method once the checkout opens.
-async function prefillFromUser(client, email) {
+// and the saved payment method once the checkout opens. `shopper` is the
+// sign-in response's { email, profile, address, card }, already reduced to the
+// default address and card.
+async function prefillFromShopper(client, shopper) {
   try {
-    const cloud = await window.LiquidCommerce(CLOUD_API_KEY, {
-      env: CLOUD_API_ENV,
-      googlePlacesApiKey: ""
-    });
+    const { profile, address: addr, card } = shopper;
 
-    // session() upserts and returns the full user, incl. addresses + savedPayments.
-    const userResponse = await cloud.user.session({ email });
-    const user = userResponse?.data;
-    if (!user) {
-      console.warn("[RL] No cloud user found for", email);
-      return;
-    }
-
-    // Storefront shipping address, from the user's default (or first) saved address.
-    const addr = (user.addresses || []).find(a => a.isDefault) || (user.addresses || [])[0];
+    // Storefront shipping address.
     if (addr) {
       await client.actions.address.setAddressManually(
         {
@@ -312,40 +307,38 @@ async function prefillFromUser(client, email) {
         },
         { latitude: addr.lat, longitude: addr.long }
       );
-      console.log("[RL] prefilled address:", addr.id);
+      console.log("[RL] prefilled address");
     } else {
-      console.warn("[RL] user has no saved address");
+      console.warn("[RL] shopper has no saved address — add one at /create-payment");
     }
 
-    // Once the checkout opens, prefill the customer info + saved payment method.
-    const pm = (user.savedPayments || []).find(p => p.isDefault) || (user.savedPayments || [])[0];
     // birthDate comes back as an ISO timestamp (e.g. 1990-01-01T00:00:00.000Z);
     // the Elements birthdate field expects MM/DD/YYYY.
-    const birthDate = toElementsBirthDate(user.birthDate);
-    console.log("[RL] birthDate:", user.birthDate, "→", birthDate);
+    const birthDate = toElementsBirthDate(profile.birthDate);
+    console.log("[RL] birthDate:", profile.birthDate, "→", birthDate);
     window.addEventListener("lce:actions.checkout_loaded", () => {
       client.actions.checkout.updateCustomerInfo({
-        firstName: user.firstName || "",
-        lastName: user.lastName || "",
-        email: user.email || email,
-        phone: user.phone || "",
+        firstName: profile.firstName || "",
+        lastName: profile.lastName || "",
+        email: shopper.email,
+        phone: profile.phone || "",
         birthDate,
-        company: user.company || "",
+        company: profile.company || "",
       });
 
-      if (pm && pm.id && pm.card) {
+      if (card) {
         client.actions.checkout.setSavedPaymentMethod({
-          id: pm.id,
+          id: card.id,
           card: {
-            brand: pm.card.brand,
-            last4: pm.card.last4,
-            expMonth: pm.card.expMonth,
-            expYear: pm.card.expYear,
+            brand: card.brand,
+            last4: card.last4,
+            expMonth: card.expMonth,
+            expYear: card.expYear,
           },
         });
-        console.log("[RL] prefilled saved payment method:", pm.id);
+        console.log("[RL] prefilled saved payment method:", card.id);
       } else {
-        console.warn("[RL] user has no saved payment — create one at /create-payment");
+        console.warn("[RL] shopper has no saved payment — add one at /create-payment");
       }
     });
   } catch (prefillError) {
@@ -355,8 +348,8 @@ async function prefillFromUser(client, email) {
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", async () => {
-  const email = await requestLogin(verifyRlUser);
+  const { shopper } = await requestLogin(signInRlUser);
   renderProductCards(PRODUCTS);
   const client = await initElements(PRODUCTS);
-  await prefillFromUser(client, email);
+  await prefillFromShopper(client, shopper);
 });

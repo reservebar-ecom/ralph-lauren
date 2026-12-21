@@ -104,9 +104,13 @@ them from their own `main.js`:
   Loaded by `/` and `/standard/`.
 - **cloud SDK** — the data API, served from
   `storage.googleapis.com/liquid-commerse-assets/sdk/cloud/`.
-  `window.LiquidCommerce(key, opts)` returns a client used for shopper records
-  (`user.session`, addresses, saved payments). Loaded by `/`, `/standard/` and
-  `/create-payment/`.
+  `window.LiquidCommerce(key, opts)` returns a client. Since DELIV-3315
+  (Dec 2026) Cloud no longer serves stored shopper data to browsers, so it is
+  only used for what stays open: address autocomplete, the card form and
+  finalizing a saved card. Loaded by `/standard/` and `/create-payment/`.
+- **elements-services `/api/ralph-lauren/*`** — sign-in and the signed-in
+  shopper's profile, default address and default card, read and written
+  server-side. Used by `/` and `/create-payment/`.
 
 The two storefront pages each render their own product cards from a `PRODUCTS`
 array of `GROUPING-*` identifiers, with matching images in
@@ -124,36 +128,42 @@ current integration.
 These two pages are one feature. `/` signs a shopper in and prefills their
 checkout; `/create-payment/` is where that shopper's details come from.
 
-**Sign-in credentials live in the backend, not in this repo and not in
-create-payment.** The email/password pairs are configured on the
-`elements-services` side; the page only asks whether a submitted pair is valid.
+**Sign-in credentials live in the backend, not in this repo.** The
+email/password pairs are configured on the `elements-services` side. Both pages
+sign in against them; neither creates or changes a password.
 
 How `/` behaves:
 
 1. A sign-in overlay collects email + password and posts them to
-   `elements-services` `/api/other/verify-rl-user`, which answers
-   `{ valid: boolean }`.
+   `elements-services` `POST /api/ralph-lauren/sign-in`. A valid login answers
+   `{ token, expiresAt, shopper }`, where `shopper` is
+   `{ email, profile, address, card }` for **that email** — its default address
+   and default card only. A wrong one is a 401.
 2. On success the storefront renders and Elements boots.
-3. `user.session({ email })` looks the shopper up in the cloud **by that same
-   email**, and the page prefills the storefront address immediately, then — on
-   the `lce:actions.checkout_loaded` event — the checkout's customer info and
-   saved card.
+3. The page prefills the storefront address from `shopper.address`
+   immediately, then — on the `lce:actions.checkout_loaded` event — the
+   checkout's customer info and saved card.
 
-`/create-payment/` is a four-step flow — email lookup → profile → address →
-payment — that creates or updates the shopper record step 3 reads: name, phone,
-birth date, address and a saved card. It does **not** create or change a
-password; it has nothing to do with signing in. Card capture uses the standalone
-`LiquidCommercePaymentElement` factory with `createConfirmationToken()` and
-`confirmPaymentSession()`.
+`/create-payment/` is a four-step flow — sign in → profile → address → payment
+— that creates or updates the shopper `/` prefills from: name, phone, birth
+date, address and a saved card. It sends the sign-in token to
+`/api/ralph-lauren/shopper/*` (`PUT profile`, `PUT address`,
+`POST payment-session`, `PUT card`), which only ever reach the signed-in
+email. Saving an address or card replaces the previous one. Card capture uses
+the standalone `LiquidCommercePaymentElement` factory with a payment session
+opened by elements-services, then `createConfirmationToken()` and the cloud
+SDK's `confirmPaymentSession()` for the `pm_…` id, which is sent to
+`PUT card`.
 
-> **The email is the join between the two.** Whatever email you enter in
-> create-payment must be the same email that is configured with a password in
-> the backend. Sign in at `/` with a backend-configured email that has no
-> matching shopper record and the gate opens, but there is nothing to prefill —
-> the console logs `No cloud user found for <email>`.
+> **Why the server hop.** Until Dec 2026 both pages called the cloud SDK's
+> `user.session({ email })` from the browser and got the whole shopper back.
+> Cloud now strips profile, addresses and cards from that answer for browser
+> callers and refuses address and card writes outright (DELIV-3315), because
+> the browser key is public and anyone could read any shopper by email.
 
-**The gate is a demo affordance, not access control.** Verification happens in
-the browser and the page's JS is public, so treat everything here as public.
+**The storefront gate is not access control.** The store itself is public JS.
+What the sign-in protects is the shopper data: elements-services serves it only
+to a valid login, and only for that login's email.
 
 ## Configuration
 
@@ -163,9 +173,9 @@ Each entry point holds its own config constants at the top of its `main.js`:
 | --- | --- |
 | `ELEMENTS_API_ENV` | Elements environment. `production` or `staging`. |
 | `ELEMENTS_API_KEY` | Publishable Elements key (`pk_…`). |
-| `CLOUD_API_ENV` | Cloud SDK environment (`prod`). |
-| `CLOUD_API_KEY` | Cloud SDK key. |
-| `ELEMENTS_SERVICES_BASE` | Per-env base URL for `elements-services`, picked by `ELEMENTS_API_ENV`. |
+| `CLOUD_API_ENV` | Cloud SDK environment (`prod`). Not used by `/`. |
+| `CLOUD_API_KEY` | Cloud SDK key. Not used by `/`. |
+| `ELEMENTS_SERVICES_BASE` | Per-env base URL for `elements-services` (`/` picks it by `ELEMENTS_API_ENV`; create-payment uses production). |
 | `GOOGLE_PLACES_API_KEY` | Browser key for address autocomplete on create-payment. |
 
 These are all client-side keys and ship in the bundle. **Do not put a secret in

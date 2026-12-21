@@ -89,16 +89,19 @@ Consequences worth knowing:
 - **`ELEMENTS_SERVICES_BASE` has `staging` and `production` only.** The
   development environment was removed; do not reintroduce a `development` entry
   or a `customApiUrl` override.
-- **`/` and `/create-payment/` are one feature, joined by the email.** Sign-in
-  credentials are configured in the backend (`elements-services`) — not in this
-  repo and not by create-payment, which only writes shopper info (profile,
-  address, card) and never touches a password. The email entered in
-  create-payment must match a backend-configured email, or sign-in succeeds with
-  nothing to prefill (`No cloud user found for <email>` in the console). Do not
-  document or change create-payment as if it managed credentials.
-- **The sign-in gate is not access control.** Verification happens in the
-  browser against `/api/other/verify-rl-user` and the page's JS is public. Do
-  not describe it as securing anything.
+- **`/` and `/create-payment/` are one feature, joined by the login.** Both
+  sign in at elements-services `POST /api/ralph-lauren/sign-in`; credentials are
+  configured there, not in this repo, and neither page creates or changes a
+  password. create-payment writes shopper info (profile, address, card) for the
+  signed-in email through `/api/ralph-lauren/shopper/*` with the sign-in token.
+- **Never read or write shopper data with the cloud SDK from the browser.**
+  Since DELIV-3315 (Dec 2026) Cloud answers browser callers' `user.session()`
+  with an empty shell and refuses `user.fetch`, address and card writes (403).
+  That data goes through elements-services. The cloud SDK is fine for address
+  autocomplete, the card form and `confirmPaymentSession()`.
+- **The storefront gate is not access control; the shopper data is.** The store
+  is public JS and the overlay is cosmetic. elements-services serves shopper
+  data only to a valid login, and only for that login's email.
 - **Birth dates need converting.** The cloud API returns ISO
   (`1990-01-01T00:00:00.000Z`); the Elements checkout birthdate input validates
   `MM/DD/YYYY` and stays disabled otherwise. `toElementsBirthDate()` in

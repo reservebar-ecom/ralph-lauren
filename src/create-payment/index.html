@@ -164,7 +164,7 @@
         <div class="brand">
           <span>Ralph Lauren</span><span class="x">x</span><span class="rb">ReserveBar</span>
         </div>
-        <p class="sub">Create or update a shopper. Address and card are optional — you can save just the profile.</p>
+        <p class="sub">Sign in, then create or update your shopper. Address and card are optional — you can save just the profile.</p>
       </header>
 
       <ol class="steps">
@@ -177,16 +177,19 @@
       <section class="card" id="card-profile" data-state="active">
         <div class="card-head"><span class="badge">1</span><h2>Shopper</h2></div>
 
-        <!-- 1a — email lookup -->
+        <!-- 1a — sign-in (same logins as the secured store) -->
         <form class="card-body" id="email-form" novalidate>
           <label>Email
             <input type="email" id="f-email" placeholder="you@example.com" required autocomplete="email" />
           </label>
-          <p class="hint">We'll load this shopper if they already exist, or start a new one.</p>
-          <button class="btn primary" type="submit">Continue</button>
+          <label>Password
+            <input type="password" id="f-password" required autocomplete="current-password" />
+          </label>
+          <p class="hint">Use your store login. We'll load your saved details, or start a new shopper.</p>
+          <button class="btn primary" type="submit">Sign in</button>
         </form>
 
-        <!-- 1b — profile details (revealed after the email lookup) -->
+        <!-- 1b — profile details (revealed after sign-in) -->
         <form class="card-body" id="profile-form" novalidate hidden>
           <div class="status" id="profile-status"></div>
           <div class="row">
@@ -210,7 +213,7 @@
           </div>
           <div class="btn-row">
             <button class="btn primary" type="submit" id="profile-submit">Create shopper</button>
-            <button class="btn ghost" type="button" id="change-email">Change email</button>
+            <button class="btn ghost" type="button" id="change-email">Sign out</button>
           </div>
         </form>
         <div class="card-summary"></div>
